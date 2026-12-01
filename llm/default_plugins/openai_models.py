@@ -1717,7 +1717,9 @@ class Chat(_Shared, KeyModel):
         client = self.get_client(key)
         usage = None
         if stream:
-            completion = client.chat.completions.create(
+            from ._openai_chat_stream import chat_chunks
+
+            completion = client.chat.completions.with_streaming_response.create(
                 model=self.model_name or self.model_id,
                 messages=messages,
                 stream=True,
@@ -1725,7 +1727,7 @@ class Chat(_Shared, KeyModel):
             )
             chunks = []
             tool_calls: dict[int, Any] = {}
-            for chunk in completion:
+            for chunk in chat_chunks(completion):
                 chunks.append(chunk)
                 if chunk.usage:
                     usage = chunk.usage.model_dump()
@@ -1836,7 +1838,9 @@ class AsyncChat(_Shared, AsyncKeyModel):
         client = self.get_client(key, async_=True)
         usage = None
         if stream:
-            completion = await client.chat.completions.create(
+            from ._openai_chat_stream import async_chat_chunks
+
+            completion = client.chat.completions.with_streaming_response.create(
                 model=self.model_name or self.model_id,
                 messages=messages,
                 stream=True,
@@ -1844,7 +1848,7 @@ class AsyncChat(_Shared, AsyncKeyModel):
             )
             chunks = []
             tool_calls: dict[int, Any] = {}
-            async for chunk in completion:
+            async for chunk in async_chat_chunks(completion):
                 if chunk.usage:
                     usage = chunk.usage.model_dump()
                 chunks.append(chunk)
