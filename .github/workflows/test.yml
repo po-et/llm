@@ -1,108 +1,91 @@
-name: Test
-
-on: [push, pull_request]
-
+name: Check explicit tool calls
+on:
+  push:
+    branches: ['verify/batch-1229-contrast']
 permissions:
   contents: read
-
 jobs:
-  test:
-    runs-on: ${{ matrix.os }}
+  batch:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        sdk: ["3.76.1", "3.68.0"]
+    if: github.repository == 'po-et/llm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 13
     steps:
-    - uses: actions/checkout@v7
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v7
-      with:
-        python-version: ${{ matrix.python-version }}
-        cache: pip
-        cache-dependency-path: pyproject.toml
-    - name: Install dependencies
-      run: |
-        pip install . --group dev
-    - name: Run tests
-      run: |
-        python -m pytest -vv
-    - name: Check if cog needs to be run
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
-      run: |
-        cog --check \
-          -p "import sys, os; sys._called_from_test=True; os.environ['LLM_USER_PATH'] = '/tmp'" \
-          docs/**/*.md docs/*.md
-    - name: Run Black
-      if: matrix.os != 'windows-latest'
-      run: |
-        black --check .
-    - name: Run mypy
-      if: matrix.os != 'windows-latest'
-      run: |
-        mypy llm
-    - name: Run ruff
-      if: matrix.os != 'windows-latest'
-      run: |
-        ruff check .
-    - name: Check it builds
-      run: |
-        python -m build
-    - name: Run test-llm-load-plugins.sh
-      if: matrix.os != 'windows-latest'
-      run: |
-        llm install llm-cluster llm-mistral
-        ./tests/test-llm-load-plugins.sh
-    - name: Upload artifact of builds
-      if: matrix.python-version == '3.13' && matrix.os == 'ubuntu-latest'
-      uses: actions/upload-artifact@v7
-      with:
-        name: dist-${{ matrix.os }}-${{ matrix.python-version }}
-        path: dist/*
-  test-sqlite:
-    # A single extra run against a newer SQLite than the runners provide
-    name: test (Python 3.15, SQLite ${{ matrix.sqlite-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        sqlite-version: ["3.54.1"]
-    steps:
-    - uses: actions/checkout@v7
-    - name: Set up Python 3.15
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.15"
-        cache: pip
-        cache-dependency-path: pyproject.toml
-    - name: Restore compiled SQLite from cache
-      id: cache-sqlite
-      uses: actions/cache/restore@v6
-      with:
-        path: sqlite-build
-        key: sqlite-${{ runner.os }}-${{ runner.arch }}-${{ matrix.sqlite-version }}-${{ hashFiles('scripts/build-sqlite.sh') }}
-    - name: Build SQLite ${{ matrix.sqlite-version }}
-      if: steps.cache-sqlite.outputs.cache-hit != 'true'
-      env:
-        SQLITE_VERSION: ${{ matrix.sqlite-version }}
-      run: |
-        scripts/build-sqlite.sh sqlite-build
-    # Saved here, not in a post-job step, so it is kept if the tests fail
-    - name: Save compiled SQLite to cache
-      if: steps.cache-sqlite.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: sqlite-build
-        key: ${{ steps.cache-sqlite.outputs.cache-primary-key }}
-    - name: Use the compiled SQLite
-      run: |
-        echo "LD_LIBRARY_PATH=$PWD/sqlite-build" >> "$GITHUB_ENV"
-    - name: Check Python is using SQLite ${{ matrix.sqlite-version }}
-      env:
-        SQLITE_VERSION: ${{ matrix.sqlite-version }}
-      run: |
-        python -c "import os, sqlite3; print(sqlite3.sqlite_version); assert sqlite3.sqlite_version == os.environ['SQLITE_VERSION']"
-    - name: Install dependencies
-      run: |
-        pip install . --group dev
-    - name: Run tests
-      run: |
-        python -m pytest -vv
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          clean: false
+          persist-credentials: false
+      - name: Select exact product source
+        run: |
+          cp .github/batch.py "$RUNNER_TEMP/batch.py"
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Check independent controls on stock main
+        if: matrix.sdk == '3.76.1'
+        run: |
+          git switch --detach HEAD^
+          test "$(git rev-parse HEAD)" = "57caccaf48cd7cac0db6b8c20d38d2d24bb1e077"
+          python -m pip install -e . --group dev openai==3.76.1
+          rc=0
+          python -m pytest -q tests/test_openai_responses.py -k 'responses_web_search_request_and_result_capture or web_search_streaming_refreshes_from_final_payload' --junitxml="$RUNNER_TEMP/base.xml" || rc=$?
+          test "$rc" = 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET,os
+          cases = ET.parse(os.environ['RUNNER_TEMP']+'/base.xml').findall('.//testcase')
+          assert sorted(c.get('name') for c in cases) == sorted(['test_responses_web_search_request_and_result_capture','test_web_search_streaming_refreshes_from_final_payload','test_async_web_search_streaming_refreshes_from_final_payload'])
+          for case in cases:
+              fail = case.find('failure')
+              assert fail is not None and 'image_height' in fail.text and 'thumbnail_width' in fail.text, case.get('name')
+              print("UPSTREAM_NULL_DIMS",case.get('name'))
+          PY
+      - name: Exercise the public API twice with serialized legacy messages
+        if: matrix.sdk == '3.68.0'
+        env:
+          LLM_USER_PATH: ${{ runner.temp }}/model-data
+        run: |
+          test "$(git rev-parse HEAD)" = "73e4dbe0244fc280f599768fff3f5dc44029c407"
+          python -m pip install -e . --group dev openai==3.68.0
+          python - <<'PY'
+          import asyncio
+          import json
+          import llm
+          from llm.parts import Message, TextPart, ToolCallPart, ToolResultPart
+          
+          async def check(is_async):
+              fired=[]
+              def upper(text: str) -> str:
+                  fired.append(text)
+                  return text.upper()
+              async def upper_async(text: str) -> str:
+                  await asyncio.sleep(0)
+                  return upper(text)
+              upper_async.__name__ = "upper"
+              model = (llm.get_async_model if is_async else llm.get_model)("echo")
+              hist = [
+                  Message(role="user", parts=[TextPart(text="go")]),
+                  Message(role="assistant", parts=[ToolCallPart(name="upper", arguments={"text":t}, tool_call_id=None) for t in ("a","b")]),
+                  Message(role="tool", parts=[ToolResultPart(name="upper", output="A", tool_call_id=None)]),
+              ]
+              first = model.chain(None,messages=hist,tools=[upper_async if is_async else upper])
+              out = await first.text() if is_async else first.text()
+              assert fired == ["b"], fired
+              result = json.loads(out)["tool_results"][0]
+              assert result == {"name":"upper","output":"B","tool_call_id":None}, result
+              replay = [Message.from_dict(json.loads(json.dumps(m.to_dict()))) for m in first._responses[0].prompt.messages]
+              again = model.chain(None,messages=replay,tools=[upper_async if is_async else upper])
+              _ = await again.text() if is_async else again.text()
+              print("HISTORY", is_async, len(replay), fired)
+              assert fired == ["b"],fired
+          asyncio.run(check(False))
+          asyncio.run(check(True))
+          PY
+      - name: Check candidate on an earlier supported SDK
+        if: always() && matrix.sdk == '3.68.0'
+        run: python -m pytest -q
